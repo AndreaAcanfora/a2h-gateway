@@ -168,7 +168,18 @@ func cmdServe(args []string, stderr io.Writer) int {
 	defer g.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go g.Run(ctx)
+	worker := make(chan struct{})
+	go func() { defer close(worker); g.Run(ctx) }()
+	defer func() {
+		// Let the worker store the outcome of what it is sending before the
+		// database closes.
+		stop()
+		select {
+		case <-worker:
+		case <-time.After(10 * time.Second):
+			log.Warn("deliveries still running at exit; they will be retried at the next start")
+		}
+	}()
 	addr := env("A2H_LISTEN", ":8080")
 	srv := &http.Server{Addr: addr, Handler: g.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {

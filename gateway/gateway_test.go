@@ -762,7 +762,114 @@ func TestInMemoryStoresAreSeparate(t *testing.T) {
 	b, _ := OpenStore(":memory:")
 	defer b.Close()
 	a.addJob(context.Background(), a.db, job{Kind: "deliver", InteractionID: "x", RunAt: time.Unix(0, 0)})
-	if jobs, _ := b.takeDueJobs(context.Background(), time.Now(), 10); len(jobs) != 0 {
+	if jobs, _ := b.dueJobs(context.Background(), time.Now(), 10); len(jobs) != 0 {
 		t.Fatal("a job added to one in-memory store appeared in another")
+	}
+}
+
+// blocking is a channel whose first delivery hangs until its context ends.
+type blocking struct {
+	recorder
+	once    sync.Once
+	started chan struct{}
+}
+
+func (b *blocking) Deliver(ctx context.Context, n channels.Notification) error {
+	first := false
+	b.once.Do(func() { first = true })
+	if first {
+		close(b.started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return b.recorder.Deliver(ctx, n)
+}
+
+func TestShutdownKeepsInterruptedDelivery(t *testing.T) {
+	e := newEnv(t)
+	ch := &blocking{recorder: recorder{typ: "email"}, started: make(chan struct{})}
+	e.g.channels["email"] = ch
+	r := e.send(e.intent())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); e.g.Tick(ctx) }()
+	<-ch.started
+	cancel()
+	<-done
+	if s := e.status(r.InteractionID); s.State != a2h.StatePending {
+		t.Fatalf("state after the interruption: %s", s.State)
+	}
+	e.tick() // the next start
+	if s := e.status(r.InteractionID); s.State != a2h.StateWaitingInput || len(ch.got) != 1 {
+		t.Errorf("state %s after %d deliveries, want one delivery", s.State, len(ch.got))
+	}
+}
+
+func TestShutdownKeepsInterruptedWebhook(t *testing.T) {
+	e := newEnv(t)
+	started := make(chan struct{})
+	var mu sync.Mutex
+	var ids []string
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		ids = append(ids, r.Header.Get(a2h.HeaderDeliveryID))
+		first := len(ids) == 1
+		mu.Unlock()
+		if first {
+			close(started)
+			<-r.Context().Done()
+		}
+	}))
+	defer hook.Close()
+	r := e.send(e.intent(func(m *a2h.Message) {
+		m.Callback = &a2h.Callback{URL: hook.URL, Secret: "0123456789abcdef0123456789abcdef"}
+	}))
+	e.tick()
+	e.post(e.email.last().ActionURL, url.Values{"decision": {a2h.Decline}})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); e.g.Tick(ctx) }()
+	<-started
+	cancel()
+	<-done
+	e.tick() // the next start
+	e.tick() // nothing left
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ids) != 2 || ids[0] != ids[1] {
+		t.Errorf("delivery IDs %q, want the same one twice", ids)
+	}
+	if s := e.status(r.InteractionID); s.WebhookFailed {
+		t.Error("webhook marked as failed")
+	}
+}
+
+func TestCrashedJobRunsAgainAfterItsClaim(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	r := e.send(e.intent())
+	// A gateway that claims the job and dies before storing the outcome.
+	jobs, err := e.g.store.dueJobs(ctx, e.clock.Now(), 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("due jobs %v, %v", jobs, err)
+	}
+	until := e.clock.Now().Add(90 * time.Second)
+	if ok, err := e.g.store.claimJob(ctx, jobs[0], until); !ok || err != nil {
+		t.Fatalf("claim: %v, %v", ok, err)
+	}
+	if ok, _ := e.g.store.claimJob(ctx, jobs[0], until); ok {
+		t.Error("a job was claimed twice")
+	}
+	e.tick()
+	if len(e.email.got) != 0 {
+		t.Fatal("a claimed job ran")
+	}
+	e.clock.Advance(91 * time.Second)
+	e.tick()
+	if s := e.status(r.InteractionID); s.State != a2h.StateWaitingInput {
+		t.Errorf("state %s", s.State)
 	}
 }

@@ -202,36 +202,48 @@ func (s *Store) addJob(ctx context.Context, ex interface {
 	return err
 }
 
-// takeDueJobs removes and returns the jobs due at now.
-func (s *Store) takeDueJobs(ctx context.Context, now time.Time, limit int) ([]job, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+// dueJobs returns the jobs due at now. They stay stored until deleteJob, so a
+// gateway that stops halfway picks them up again.
+func (s *Store) dueJobs(ctx context.Context, now time.Time, limit int) ([]job, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, interaction_id, attempt, channel_index, run_at, payload, delivery_id FROM jobs WHERE run_at <= ? ORDER BY run_at, id LIMIT ?`, ms(now), limit)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT id, kind, interaction_id, attempt, channel_index, run_at, payload, delivery_id FROM jobs WHERE run_at <= ? ORDER BY run_at, id LIMIT ?`, ms(now), limit)
-	if err != nil {
-		return nil, err
-	}
+	defer rows.Close()
 	var jobs []job
 	for rows.Next() {
 		var j job
 		var runAt int64
 		var payload string
 		if err := rows.Scan(&j.ID, &j.Kind, &j.InteractionID, &j.Attempt, &j.ChannelIndex, &runAt, &payload, &j.DeliveryID); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		j.RunAt, j.Payload = fromMS(runAt), []byte(payload)
 		jobs = append(jobs, j)
 	}
-	rows.Close()
-	for _, j := range jobs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, j.ID); err != nil {
-			return nil, err
-		}
+	return jobs, rows.Err()
+}
+
+// claimJob postpones a due job to until, so that no other process sharing the
+// database runs it meanwhile. It reports false if one already claimed it.
+func (s *Store) claimJob(ctx context.Context, j job, until time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET run_at = ? WHERE id = ? AND run_at = ?`, ms(until), j.ID, ms(j.RunAt))
+	if err != nil {
+		return false, err
 	}
-	return jobs, tx.Commit()
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// rescheduleJob stores when and how a job runs next.
+func (s *Store) rescheduleJob(ctx context.Context, j job) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET attempt = ?, channel_index = ?, run_at = ? WHERE id = ?`, j.Attempt, j.ChannelIndex, ms(j.RunAt), j.ID)
+	return err
+}
+
+func (s *Store) deleteJob(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, id)
+	return err
 }
 
 func (s *Store) putSession(ctx context.Context, key string, data []byte, expires time.Time) error {

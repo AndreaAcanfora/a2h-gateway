@@ -62,6 +62,10 @@ delivery attempt", and 1.12.7 uses it to deduplicate deliveries. A new ID per
 attempt makes deduplication impossible. *Here:* one ID per event, repeated on
 every retry of that event.
 
+Deliveries and webhooks stay in the database until their outcome is stored,
+so a restart does not lose them. After a crash the interrupted one runs again
+within two minutes: a message can arrive twice (same link, same delivery ID).
+
 ## Evidence and signatures
 
 **11. JWS details.** "Detached JWS over JCS canonical payload" leaves open
